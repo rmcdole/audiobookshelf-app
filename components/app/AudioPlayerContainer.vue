@@ -306,48 +306,67 @@ export default {
      */
     async openCurrentBook() {
       if (this.$platform !== 'android') return
-      if ((await this.$localStore.getPreferenceByKey('openPlayerOnLaunch')) === '0') return
+      const log = (message) => AbsLogger.info({ tag: 'OpenCurrentBook', message })
+      if ((await this.$localStore.getPreferenceByKey('openPlayerOnLaunch')) === '0') {
+        log('turned off in settings')
+        return
+      }
+      const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
       // the player service may still hold a book from before (the app was closed while it kept running)
-      if (!this.currentPlaybackSession) await new Promise((resolve) => setTimeout(resolve, 1000))
+      if (!this.currentPlaybackSession) await sleep(1000)
       if (this.currentPlaybackSession) {
+        log('a book is already loaded - opening it full screen')
         this.$refs.audioPlayer?.expandToFullscreen()
         return
       }
-      const item = await this.findCurrentBook()
-      if (!item) return
+      // the server sign-in can finish after the app reports ready: give it up to 10 s
+      for (let i = 0; i < 20 && !this.$store.state.user.user && this.$store.state.networkConnected; i++) await sleep(500)
+      const item = await this.findCurrentBook(log)
+      if (!item) {
+        log('no book in progress found')
+        return
+      }
       if (this.currentPlaybackSession) {
+        log('a book was loaded meanwhile - opening it full screen')
         this.$refs.audioPlayer?.expandToFullscreen()
         return
       }
+      log(`loading ${item.libraryItemId} paused, full screen`)
       this.$refs.audioPlayer?.openFullscreenWhenLoaded()
       this.playLibraryItem({ ...item, paused: true })
     },
     /** The most recently listened, unfinished audiobook or episode: from the server, else from this phone's downloads */
-    async findCurrentBook() {
+    async findCurrentBook(log = () => {}) {
       if (this.$store.state.user.user && this.$store.state.networkConnected) {
+        let li = null
         try {
           const data = await this.$nativeHttp.get('/api/me/items-in-progress?limit=10', { connectTimeout: 7000, readTimeout: 7000 })
           // (ebooks in progress are listed too - skip anything without audio)
-          const li = (data?.libraryItems || []).find((i) => (i.mediaType === 'podcast' ? !!i.recentEpisode : (i.media?.numTracks || i.media?.duration) > 0))
-          if (li) {
-            const episodeId = li.recentEpisode?.id || null
-            // play the downloaded copy when there is one, as the book card's play button does
-            const local = await this.$db.getLocalLibraryItemByLId(li.id)
-            const localEpisode = local && episodeId ? (local.media?.episodes || []).find((ep) => ep.serverEpisodeId === episodeId) : null
-            if (local && (!episodeId || localEpisode)) {
-              return { libraryItemId: local.id, episodeId: localEpisode?.id || null, serverLibraryItemId: li.id, serverEpisodeId: episodeId }
-            }
-            return { libraryItemId: li.id, episodeId }
-          }
-          return null
+          li = (data?.libraryItems || []).find((i) => (i.mediaType === 'podcast' ? !!i.recentEpisode : (i.media?.numTracks || i.media?.duration) > 0))
+          log(`server: ${(data?.libraryItems || []).length} in progress, current: ${li ? li.media?.metadata?.title || li.id : 'none'}`)
+          if (!li) return null
         } catch (error) {
-          console.error('[AudioPlayerContainer] findCurrentBook: server request failed', error)
+          log(`server request failed (${error?.message || error}) - trying this phone's downloads`)
         }
+        if (li) {
+          const episodeId = li.recentEpisode?.id || null
+          // play the downloaded copy when there is one, as the book card's play button does
+          const local = await this.$db.getLocalLibraryItemByLId(li.id).catch(() => null)
+          const localEpisode = local && episodeId ? (local.media?.episodes || []).find((ep) => ep.serverEpisodeId === episodeId) : null
+          if (local && (!episodeId || localEpisode)) {
+            log('using the downloaded copy')
+            return { libraryItemId: local.id, episodeId: localEpisode?.id || null, serverLibraryItemId: li.id, serverEpisodeId: episodeId }
+          }
+          return { libraryItemId: li.id, episodeId }
+        }
+      } else {
+        log(`not signed in to the server (user: ${!!this.$store.state.user.user}, network: ${!!this.$store.state.networkConnected}) - trying this phone's downloads`)
       }
       const progress = (this.$store.state.globals.localMediaProgress || [])
         .filter((p) => p.localLibraryItemId && !p.isFinished && p.currentTime > 0)
         .sort((a, b) => (b.lastUpdate || 0) - (a.lastUpdate || 0))[0]
       if (!progress) return null
+      log(`downloads: newest progress is ${progress.localLibraryItemId}`)
       return { libraryItemId: progress.localLibraryItemId, episodeId: progress.localEpisodeId || null, serverLibraryItemId: progress.libraryItemId || null, serverEpisodeId: progress.episodeId || null }
     },
     notifyOnReady() {
@@ -500,6 +519,9 @@ export default {
     }
   },
   async mounted() {
+    // before the awaits below: the layout can report ready while they are still running, and the
+    // "open my current book" step would never run
+    this.$eventBus.$on('abs-ui-ready', this.onReady)
     this.onLocalMediaProgressUpdateListener = await AbsAudioPlayer.addListener('onLocalMediaProgressUpdate', this.onLocalMediaProgressUpdate)
     this.onSleepTimerEndedListener = await AbsAudioPlayer.addListener('onSleepTimerEnded', this.onSleepTimerEnded)
     this.onSleepTimerSetListener = await AbsAudioPlayer.addListener('onSleepTimerSet', this.onSleepTimerSet)
@@ -508,7 +530,6 @@ export default {
     this.playbackSpeed = this.$store.getters['user/getUserSetting']('playbackRate')
     console.log(`[AudioPlayerContainer] Init Playback Speed: ${this.playbackSpeed}`)
 
-    this.$eventBus.$on('abs-ui-ready', this.onReady)
     this.$eventBus.$on('play-item', this.playLibraryItem)
     this.$eventBus.$on('pause-item', this.pauseItem)
     this.$eventBus.$on('close-stream', this.closeStreamOnly)
