@@ -37,7 +37,9 @@ export default {
       sleepInterval: null,
       currentEndOfChapterTime: 0,
       serverLibraryItemId: null,
-      serverEpisodeId: null
+      serverEpisodeId: null,
+      openedOnLaunch: false,
+      lostFocusAt: 0
     }
   },
   mixins: [CellularPermissionHelpers],
@@ -230,7 +232,8 @@ export default {
         if (startTime !== undefined && startTime !== null) {
           // seek to start time
           AbsAudioPlayer.seek({ value: startTime })
-        } else if (this.$refs.audioPlayer) {
+        } else if (this.$refs.audioPlayer && startWhenReady) {
+          // (a paused request - "open my current book" - only shows it, it doesn't start it)
           this.$refs.audioPlayer.play()
         }
         this.$store.commit('setPlayerDoneStartingPlayback')
@@ -291,6 +294,61 @@ export default {
       // The UI is reporting elsewhere we are ready
       this.isReady = true
       this.notifyOnReady()
+      if (!this.openedOnLaunch) {
+        this.openedOnLaunch = true
+        this.openCurrentBook()
+      }
+    },
+    /**
+     * Open the book being listened to, full screen and paused, when the app starts (or comes back
+     * after 5+ minutes in the background). Android only; Settings > "Open my current book when the
+     * app starts" turns it off.
+     */
+    async openCurrentBook() {
+      if (this.$platform !== 'android') return
+      if ((await this.$localStore.getPreferenceByKey('openPlayerOnLaunch')) === '0') return
+      // the player service may still hold a book from before (the app was closed while it kept running)
+      if (!this.currentPlaybackSession) await new Promise((resolve) => setTimeout(resolve, 1000))
+      if (this.currentPlaybackSession) {
+        this.$refs.audioPlayer?.expandToFullscreen()
+        return
+      }
+      const item = await this.findCurrentBook()
+      if (!item) return
+      if (this.currentPlaybackSession) {
+        this.$refs.audioPlayer?.expandToFullscreen()
+        return
+      }
+      this.$refs.audioPlayer?.openFullscreenWhenLoaded()
+      this.playLibraryItem({ ...item, paused: true })
+    },
+    /** The most recently listened, unfinished audiobook or episode: from the server, else from this phone's downloads */
+    async findCurrentBook() {
+      if (this.$store.state.user.user && this.$store.state.networkConnected) {
+        try {
+          const data = await this.$nativeHttp.get('/api/me/items-in-progress?limit=10', { connectTimeout: 7000, readTimeout: 7000 })
+          // (ebooks in progress are listed too - skip anything without audio)
+          const li = (data?.libraryItems || []).find((i) => (i.mediaType === 'podcast' ? !!i.recentEpisode : (i.media?.numTracks || i.media?.duration) > 0))
+          if (li) {
+            const episodeId = li.recentEpisode?.id || null
+            // play the downloaded copy when there is one, as the book card's play button does
+            const local = await this.$db.getLocalLibraryItemByLId(li.id)
+            const localEpisode = local && episodeId ? (local.media?.episodes || []).find((ep) => ep.serverEpisodeId === episodeId) : null
+            if (local && (!episodeId || localEpisode)) {
+              return { libraryItemId: local.id, episodeId: localEpisode?.id || null, serverLibraryItemId: li.id, serverEpisodeId: episodeId }
+            }
+            return { libraryItemId: li.id, episodeId }
+          }
+          return null
+        } catch (error) {
+          console.error('[AudioPlayerContainer] findCurrentBook: server request failed', error)
+        }
+      }
+      const progress = (this.$store.state.globals.localMediaProgress || [])
+        .filter((p) => p.localLibraryItemId && !p.isFinished && p.currentTime > 0)
+        .sort((a, b) => (b.lastUpdate || 0) - (a.lastUpdate || 0))[0]
+      if (!progress) return null
+      return { libraryItemId: progress.localLibraryItemId, episodeId: progress.localEpisodeId || null, serverLibraryItemId: progress.libraryItemId || null, serverEpisodeId: progress.episodeId || null }
     },
     notifyOnReady() {
       // TODO: was used on iOS to open last played media. May be removed
@@ -403,6 +461,12 @@ export default {
      * if local item is open then fetch the server media progress and update if more recent
      */
     async deviceFocused(hasFocus) {
+      // back after 5+ minutes away: open the current book full screen, as on app start
+      if (!hasFocus) this.lostFocusAt = Date.now()
+      else if (this.lostFocusAt && Date.now() - this.lostFocusAt >= 5 * 60 * 1000 && !this.$refs.audioPlayer?.showFullscreen) {
+        this.lostFocusAt = 0
+        this.openCurrentBook()
+      }
       if (!this.currentPlaybackSession || !hasFocus) return
       // dont update timestamps if player is playing
       if (this.$refs.audioPlayer?.isPlaying) return

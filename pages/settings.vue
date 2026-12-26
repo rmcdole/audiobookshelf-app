@@ -15,6 +15,12 @@
       </div>
       <p class="pl-4">{{ $strings.LabelLockOrientation }}</p>
     </div>
+    <div v-if="!isiOS" class="flex items-center py-3">
+      <div class="w-10 flex justify-center" @click.stop="toggleOpenPlayerOnLaunch">
+        <ui-toggle-switch v-model="openPlayerOnLaunch" class="pointer-events-none" />
+      </div>
+      <p class="pl-4">{{ $strings.LabelOpenPlayerOnLaunch }}</p>
+    </div>
     <div class="py-3 flex items-center">
       <p class="pr-4 w-36">{{ $strings.LabelHapticFeedback }}</p>
       <div @click.stop="showHapticFeedbackOptions">
@@ -227,6 +233,7 @@ export default {
       },
       theme: 'dark',
       lockCurrentOrientation: false,
+      openPlayerOnLaunch: true,
       settingInfo: {
         disableShakeToResetSleepTimer: {
           name: this.$strings.LabelDisableShakeToReset,
@@ -628,6 +635,11 @@ export default {
       this.$setOrientationLock(this.settings.lockOrientation)
       this.saveSettings()
     },
+    async toggleOpenPlayerOnLaunch() {
+      this.openPlayerOnLaunch = !this.openPlayerOnLaunch
+      await this.$hapticsImpact()
+      await this.$localStore.setPreferenceByKey('openPlayerOnLaunch', this.openPlayerOnLaunch ? '1' : '0')
+    },
     async saveSettings() {
       await this.$hapticsImpact()
       const updatedDeviceData = await this.$db.updateDeviceSettings({ ...this.settings })
@@ -675,6 +687,7 @@ export default {
     async init() {
       this.loading = true
       this.theme = (await this.$localStore.getTheme()) || 'dark'
+      this.openPlayerOnLaunch = (await this.$localStore.getPreferenceByKey('openPlayerOnLaunch')) !== '0'
       this.deviceData = await this.$db.getDeviceData()
       this.$store.commit('setDeviceData', this.deviceData)
       this.setDeviceSettings()

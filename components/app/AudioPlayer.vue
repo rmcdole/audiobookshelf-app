@@ -11,6 +11,11 @@
         <span class="material-symbols text-5xl" :class="{ 'text-black text-opacity-75': coverBgIsLight && theme !== 'black' }" @click="collapseFullscreen">keyboard_arrow_down</span>
       </div>
 
+      <!-- Lock button: hides skip/jump/chapter controls and the seek bar. Tap to lock, press and hold to unlock -->
+      <div class="top-6 left-16 absolute cursor-pointer select-none" @click.stop="lockBtnClick" @touchstart.stop="lockBtnTouchstart" @touchend.stop="lockBtnTouchend" @touchcancel.stop="lockBtnTouchend" @contextmenu.prevent>
+        <span class="material-symbols text-3xl" :class="[{ fill: playerSettings.lockUi }, coverBgIsLight && theme !== 'black' ? 'text-black text-opacity-75' : '']">{{ playerSettings.lockUi ? 'lock' : 'lock_open' }}</span>
+      </div>
+
       <!-- Cast button - Chromecast toggle -->
       <div v-show="showCastBtn" class="top-6 right-16 absolute cursor-pointer">
         <span class="material-symbols text-3xl" :class="coverBgIsLight && theme !== 'black' ? 'text-black' : ''" @click="castClick">{{ isCasting ? 'cast_connected' : 'cast' }}</span>
@@ -42,9 +47,15 @@
     </div>
 
     <!-- Book cover wrapper  -->
-    <div class="cover-wrapper absolute z-30 pointer-events-auto" @click="clickContainer">
+    <!-- (full screen: the cover is a big play/pause button) -->
+    <div class="cover-wrapper absolute z-30 pointer-events-auto" @click="clickCover">
       <div class="w-full h-full flex justify-center">
         <covers-book-cover v-if="libraryItem || localLibraryItemCoverSrc" ref="cover" :library-item="libraryItem" :download-cover="localLibraryItemCoverSrc" :width="bookCoverWidth" :book-cover-aspect-ratio="bookCoverAspectRatio" raw @imageLoaded="coverImageLoaded" />
+      </div>
+
+      <!-- Play/pause flash after tapping the cover -->
+      <div v-if="coverTapIcon && showFullscreen" :key="coverTapKey" class="absolute top-0 left-0 w-full h-full flex items-center justify-center pointer-events-none z-40">
+        <span class="material-symbols fill text-white cover-tap-icon">{{ coverTapIcon }}</span>
       </div>
 
       <!-- Sync failed indicator - shows error icon if progress sync failed -->
@@ -77,7 +88,7 @@
             <p class="text-xl font-mono text-success">{{ sleepTimeRemainingPretty }}</p>
           </div>
 
-          <span class="material-symbols text-3xl text-fg cursor-pointer" :class="chapters.length ? 'text-opacity-75' : 'text-opacity-10'" @click="clickChaptersBtn">format_list_bulleted</span>
+          <span class="material-symbols text-3xl text-fg cursor-pointer" :class="chapters.length && !playerSettings.lockUi ? 'text-opacity-75' : 'text-opacity-10'" @click="clickChaptersBtn">format_list_bulleted</span>
         </div>
       </div>
       <div v-else class="w-full h-full absolute top-0 left-0 pointer-events-none" style="background: var(--gradient-minimized-audio-player)" />
@@ -191,10 +202,23 @@ export default {
       coverRgb: 'rgb(55, 56, 56)',
       coverBgIsLight: false,
       titleMarquee: null,
-      isRefreshingUI: false
+      isRefreshingUI: false,
+      pendingFullscreen: false,
+      coverTapIcon: null,
+      coverTapKey: 0,
+      coverTapTimeout: null,
+      lockHoldTimer: null,
+      lockHoldDone: false
     }
   },
   watch: {
+    playbackSession(val) {
+      // the book the app opened on start has loaded: show it full screen
+      if (val && this.pendingFullscreen) {
+        this.pendingFullscreen = false
+        this.$nextTick(() => this.expandToFullscreen())
+      }
+    },
     showFullscreen(val) {
       this.updateScreenSize()
       this.$store.commit('setPlayerFullscreen', !!val)
@@ -441,7 +465,64 @@ export default {
     },
     clickChaptersBtn() {
       if (!this.chapters.length) return
+      // no chapter jumps while the player is locked
+      if (this.playerSettings.lockUi) {
+        this.$toast.info(this.$strings.ToastPlayerIsLocked)
+        return
+      }
       this.showChapterModal = true
+    },
+    /** Expand as soon as the book being loaded arrives (used when the app opens the current book) */
+    openFullscreenWhenLoaded() {
+      if (this.playbackSession) this.expandToFullscreen()
+      else this.pendingFullscreen = true
+    },
+    /** Full screen: the big cover is a play/pause button. Minimized: it opens the player, as before */
+    async clickCover() {
+      if (!this.showFullscreen) {
+        this.clickContainer()
+        return
+      }
+      if (this.showLoadingState) return
+      const wasPlaying = this.isPlaying
+      await this.playPauseClick()
+      this.coverTapIcon = wasPlaying ? 'pause' : 'play_arrow'
+      this.coverTapKey++
+      clearTimeout(this.coverTapTimeout)
+      this.coverTapTimeout = setTimeout(() => (this.coverTapIcon = null), 700)
+    },
+    setLockUi(locked) {
+      this.playerSettings.lockUi = !!locked
+      this.savePlayerSettings()
+    },
+    lockBtnTouchstart() {
+      this.lockHoldDone = false
+      if (!this.playerSettings.lockUi) return
+      clearTimeout(this.lockHoldTimer)
+      // unlocking takes a deliberate press and hold, so a pocket or a stray tap can't do it
+      this.lockHoldTimer = setTimeout(async () => {
+        this.lockHoldDone = true
+        this.setLockUi(false)
+        await this.$hapticsImpact()
+        this.$toast.info(this.$strings.ToastPlayerUnlocked)
+      }, 800)
+    },
+    lockBtnTouchend() {
+      clearTimeout(this.lockHoldTimer)
+    },
+    async lockBtnClick() {
+      // the click that ends a press and hold that just unlocked
+      if (this.lockHoldDone) {
+        this.lockHoldDone = false
+        return
+      }
+      if (this.playerSettings.lockUi) {
+        this.$toast.info(this.$strings.ToastPlayerIsLocked)
+        return
+      }
+      this.setLockUi(true)
+      await this.$hapticsImpact()
+      this.$toast.info(this.$strings.ToastPlayerLocked)
     },
     async coverImageLoaded(fullCoverUrl) {
       if (!fullCoverUrl) return
@@ -1051,6 +1132,8 @@ export default {
     }
 
     this.forceCloseDropdownMenu()
+    clearTimeout(this.coverTapTimeout)
+    clearTimeout(this.lockHoldTimer)
     this.$eventBus.$off('minimize-player', this.minimizePlayerEvt)
     document.body.removeEventListener('touchstart', this.touchstart)
     document.body.removeEventListener('touchend', this.touchend)
@@ -1065,6 +1148,21 @@ export default {
 </script>
 
 <style>
+.cover-tap-icon {
+  font-size: 84px;
+  text-shadow: 0 0 16px rgba(0, 0, 0, 0.6);
+  animation: cover-tap-fade 0.7s ease-out forwards;
+}
+@keyframes cover-tap-fade {
+  0% {
+    opacity: 0.95;
+    transform: scale(0.8);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.15);
+  }
+}
 :root {
   --cover-image-width: 0px;
   --cover-image-height: 0px;
