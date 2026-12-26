@@ -43,7 +43,8 @@ export default {
     return {
       currentPlaybackRate: 0,
       MIN_SPEED: 0.5,
-      MAX_SPEED: 10
+      MAX_SPEED: 10,
+      SPEED_STEP: 0.05 // MediaServer fork: was 0.1
     }
   },
   watch: {
@@ -74,22 +75,27 @@ export default {
       return [0.5, 1, 1.2, 1.5, 1.7, 2, 3]
     },
     canIncrement() {
-      return this.playbackRate + 0.1 <= this.MAX_SPEED
+      return this.playbackRate + this.SPEED_STEP <= this.MAX_SPEED + 0.001
     },
     canDecrement() {
-      return this.playbackRate - 0.1 >= this.MIN_SPEED
+      return this.playbackRate - this.SPEED_STEP >= this.MIN_SPEED - 0.001
     }
   },
   methods: {
     increment() {
-      if (this.selected + 0.1 > this.MAX_SPEED) return
-      var newPlaybackRate = this.selected + 0.1
-      this.selected = Number(newPlaybackRate.toFixed(1))
+      if (!this.canIncrement) return
+      this.selected = this.stepFrom(this.selected, 1)
     },
     decrement() {
-      if (this.selected - 0.1 < this.MIN_SPEED) return
-      var newPlaybackRate = this.selected - 0.1
-      this.selected = Number(newPlaybackRate.toFixed(1))
+      if (!this.canDecrement) return
+      this.selected = this.stepFrom(this.selected, -1)
+    },
+    /** Next 0.05 step up or down; a speed between steps (e.g. 1.33 from an older version) snaps to the nearest one */
+    stepFrom(rate, direction) {
+      const steps = Math.round(rate / this.SPEED_STEP)
+      const snapped = steps * this.SPEED_STEP
+      const next = Math.abs(snapped - rate) > 0.001 && Math.sign(snapped - rate) === direction ? snapped : snapped + direction * this.SPEED_STEP
+      return Number(Math.min(this.MAX_SPEED, Math.max(this.MIN_SPEED, next)).toFixed(2))
     },
     modalInput(val) {
       if (!val) {
