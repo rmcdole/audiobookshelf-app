@@ -158,6 +158,11 @@ class AbsAudioPlayerWeb extends WebPlugin {
     this.volumeBoost = value
   }
 
+  // PluginMethod (Android only: the native player can outlive the screen)
+  resendCurrentSession() {
+    return { ready: true, hasSession: false }
+  }
+
   // PluginMethod
   setChapterTrack({ enabled }) {
     this.useChapterTrack = enabled

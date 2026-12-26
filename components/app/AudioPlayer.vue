@@ -204,6 +204,7 @@ export default {
       titleMarquee: null,
       isRefreshingUI: false,
       pendingFullscreen: false,
+      listenersReady: false,
       coverTapIcon: null,
       coverTapKey: 0,
       coverTapTimeout: null,
@@ -1033,6 +1034,8 @@ export default {
       AbsAudioPlayer.addListener('onProgressSyncFailing', this.showProgressSyncIsFailing)
       AbsAudioPlayer.addListener('onProgressSyncSuccess', this.showProgressSyncSuccess)
       AbsAudioPlayer.addListener('onPlaybackSpeedChanged', this.onPlaybackSpeedChanged)
+      // native calls run in order, so anything asked of the player after this sees these listeners
+      this.listenersReady = true
     },
     async screenOrientationChange() {
       if (this.isRefreshingUI) return

@@ -385,6 +385,34 @@ class AbsAudioPlayer : Plugin() {
     }
   }
 
+  /**
+   * The screen restarts but the player service can outlive it (the app was left with Back while a book
+   * played, or Android closed the screen to save memory). Send the book it holds to the screen again,
+   * so the screen shows it instead of loading a book over it. ready=false: the service is not bound yet.
+   */
+  @PluginMethod
+  fun resendCurrentSession(call: PluginCall) {
+    if (!::playerNotificationService.isInitialized) {
+      return call.resolve(JSObject().apply { put("ready", false) })
+    }
+    Handler(Looper.getMainLooper()).post {
+      val ret = JSObject()
+      ret.put("ready", true)
+      val session = playerNotificationService.currentPlaybackSession
+      if (session == null || PlayerNotificationService.isClosed) {
+        ret.put("hasSession", false)
+      } else {
+        val isPlaying = playerNotificationService.currentPlayer.isPlaying
+        playerNotificationService.clientEventEmitter?.onPlaybackSession(session)
+        playerNotificationService.sendClientMetadata(PlayerState.READY)
+        playerNotificationService.clientEventEmitter?.onPlayingUpdate(isPlaying)
+        ret.put("hasSession", true)
+        ret.put("isPlaying", isPlaying)
+      }
+      call.resolve(ret)
+    }
+  }
+
   @PluginMethod
   fun closePlayback(call: PluginCall) {
     Handler(Looper.getMainLooper()).post {

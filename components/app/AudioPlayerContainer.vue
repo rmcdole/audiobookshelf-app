@@ -39,7 +39,9 @@ export default {
       serverLibraryItemId: null,
       serverEpisodeId: null,
       openedOnLaunch: false,
-      lostFocusAt: 0
+      lostFocusAt: 0,
+      launch: null,
+      openFromPhoneDone: null
     }
   },
   mixins: [CellularPermissionHelpers],
@@ -53,6 +55,11 @@ export default {
     },
     currentPlaybackSession() {
       return this.$store.state.currentPlaybackSession
+    }
+  },
+  watch: {
+    currentPlaybackSession(session) {
+      this.rememberPlayerItem(session)
     }
   },
   methods: {
@@ -299,11 +306,81 @@ export default {
         this.openCurrentBook()
       }
     },
-    /**
-     * Open the book being listened to, full screen and paused, when the app starts (or comes back
-     * after 5+ minutes in the background). Android only; Settings > "Open my current book when the
-     * app starts" turns it off.
+    /*
+     * "Open my current book when the app starts" (Android; Settings turns it off). In steps:
+     *  1. openFromPhone, as the app starts: show the book the player service still holds, else the
+     *     last book from the phone if it is downloaded, at the phone's position - no network wait.
+     *  2. beforeStartupSync, called by the layout just before the start-up sync (which makes phone
+     *     and server agree, newest wins): note the server's position for that book.
+     *  3. openCurrentBook, once the app is ready: check the book on screen against the server - switch
+     *     book or move with an undo notice, or ask when both sides moved apart - or, with nothing on
+     *     screen yet, load the server's current book.
      */
+    async openFromPhone() {
+      if (this.$platform !== 'android') return
+      if ((await this.$localStore.getPreferenceByKey('openPlayerOnLaunch')) === '0') return
+      const log = (message) => AbsLogger.info({ tag: 'OpenCurrentBook', message })
+      const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+      // the player registers its native listeners (and loads its speed) first
+      for (let i = 0; i < 30 && !this.$refs.audioPlayer?.listenersReady; i++) await sleep(100)
+      // the player service can outlive the screen (left with Back while playing, or closed by Android)
+      for (let i = 0; i < 20; i++) {
+        const res = await AbsAudioPlayer.resendCurrentSession().catch(() => ({ ready: true }))
+        if (res.ready === false) {
+          await sleep(100) // service not bound yet
+          continue
+        }
+        if (res.hasSession) {
+          log(`the player still had a book (${res.isPlaying ? 'playing' : 'paused'}) - showing it`)
+          this.launch = { kept: true }
+          this.$refs.audioPlayer?.openFullscreenWhenLoaded()
+          return
+        }
+        break
+      }
+      const item = await this.getLastPlayerItem()
+      if (!item?.libraryItemId?.startsWith('local')) {
+        log(item ? 'the last book is streamed - waiting for the server' : 'no last book saved yet - waiting for the server')
+        return
+      }
+      const all = await this.$db.getAllLocalMediaProgress().catch(() => [])
+      const prog = (all || []).find((p) => p.localLibraryItemId === item.libraryItemId && (p.localEpisodeId || null) === (item.episodeId || null))
+      if (!prog || prog.isFinished) {
+        log(prog ? 'the last book is finished - waiting for the server' : 'no saved position on this phone - waiting for the server')
+        return
+      }
+      if (this.currentPlaybackSession) return
+      this.launch = { item, phone: { currentTime: prog.currentTime || 0, lastUpdate: prog.lastUpdate || 0 } }
+      log(`opening the last book from this phone: ${item.title || item.libraryItemId} at ${this.$secondsToTimestamp(prog.currentTime || 0)}`)
+      this.$refs.audioPlayer?.openFullscreenWhenLoaded()
+      await this.playLibraryItem({ ...item, paused: true })
+    },
+    async beforeStartupSync() {
+      await Promise.race([this.openFromPhoneDone, new Promise((resolve) => setTimeout(resolve, 3000))]).catch(() => {})
+      const item = this.launch?.item
+      if (!item?.serverLibraryItemId || !this.$store.state.user.user) return
+      const p = this.$store.getters['user/getUserMediaProgress'](item.serverLibraryItemId, item.serverEpisodeId)
+      this.launch.server = p ? { currentTime: p.currentTime || 0, lastUpdate: p.lastUpdate || 0, isFinished: !!p.isFinished } : null
+      this.launch.serverNoted = true
+    },
+    async getLastPlayerItem() {
+      try {
+        return JSON.parse((await this.$localStore.getPreferenceByKey('lastPlayerItem')) || 'null')
+      } catch (error) {
+        return null
+      }
+    },
+    /** Remember the book in the player, for opening it from the phone on the next start */
+    rememberPlayerItem(session) {
+      if (!session || this.$platform !== 'android') return
+      const local = session.localLibraryItem
+      const item = local
+        ? { libraryItemId: local.id, episodeId: session.localEpisodeId || null, serverLibraryItemId: session.libraryItemId || null, serverEpisodeId: session.episodeId || null }
+        : { libraryItemId: session.libraryItemId, episodeId: session.episodeId || null, serverLibraryItemId: session.libraryItemId, serverEpisodeId: session.episodeId || null }
+      if (!item.libraryItemId) return
+      this.$localStore.setPreferenceByKey('lastPlayerItem', JSON.stringify({ ...item, title: session.displayTitle || '' }))
+    },
+    /** Step 3 (also when coming back after 5+ minutes away) */
     async openCurrentBook() {
       if (this.$platform !== 'android') return
       const log = (message) => AbsLogger.info({ tag: 'OpenCurrentBook', message })
@@ -312,8 +389,19 @@ export default {
         return
       }
       const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-      // the player service may still hold a book from before (the app was closed while it kept running)
-      if (!this.currentPlaybackSession) await sleep(1000)
+      await Promise.race([this.openFromPhoneDone, sleep(5000)]).catch(() => {})
+      const launch = this.launch
+      if (launch && !launch.checked) {
+        launch.checked = true
+        if (launch.item) {
+          try {
+            await this.checkPhoneBookWithServer(launch, log)
+          } catch (error) {
+            log(`server check failed: ${error?.message || error}`)
+          }
+          return
+        }
+      }
       if (this.currentPlaybackSession) {
         log('a book is already loaded - opening it full screen')
         this.$refs.audioPlayer?.expandToFullscreen()
@@ -335,30 +423,141 @@ export default {
       this.$refs.audioPlayer?.openFullscreenWhenLoaded()
       this.playLibraryItem({ ...item, paused: true })
     },
+    /**
+     * The book on screen came from the phone. Newest wins, as in the rest of the app:
+     *  - another book was listened to more recently elsewhere: switch to it (undo notice)
+     *  - same book, server newer and further along: move there (undo notice)
+     *  - the newer side is BEHIND the older one (listened offline here and elsewhere, or rewound): ask
+     */
+    async checkPhoneBookWithServer(launch, log) {
+      const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+      for (let i = 0; i < 20 && !this.$store.state.user.user && this.$store.state.networkConnected; i++) await sleep(500)
+      if (!this.$store.state.user.user || !this.$store.state.networkConnected) {
+        log("offline - keeping this phone's position")
+        return
+      }
+      const { item, phone } = launch
+      const server = launch.serverNoted ? launch.server : null
+      const data = await this.$nativeHttp.get('/api/me/items-in-progress?limit=10', { connectTimeout: 7000, readTimeout: 7000 })
+      const latest = (data?.libraryItems || []).find(this.hasAudioInProgress)
+      const sameBook = latest && latest.id === item.serverLibraryItemId && (latest.recentEpisode?.id || null) === (item.serverEpisodeId || null)
+      const lastHere = Math.max(phone?.lastUpdate || 0, server?.lastUpdate || 0)
+      const finishedElsewhere = !!server?.isFinished && server.lastUpdate > (phone?.lastUpdate || 0)
+      if (finishedElsewhere) log('this book was finished on another device')
+      if (latest && !sameBook && ((latest.progressLastUpdate || 0) > lastHere || finishedElsewhere)) {
+        const title = latest.recentEpisode?.title || latest.media?.metadata?.title || ''
+        log(`"${title}" was listened to more recently on another device - switching to it`)
+        const next = await this.toPlayable(latest, log)
+        this.$refs.audioPlayer?.openFullscreenWhenLoaded()
+        await this.playLibraryItem({ ...next, paused: true })
+        this.undoToast(this.$getString('ToastSwitchedBook', [title]), () => {
+          log('undo: back to the previous book')
+          this.$refs.audioPlayer?.openFullscreenWhenLoaded()
+          this.playLibraryItem({ ...item, paused: true })
+        })
+        return
+      }
+      if (!phone || !server || finishedElsewhere) {
+        if (!finishedElsewhere) log(`nothing to compare (phone: ${!!phone}, server: ${!!server})`)
+        return
+      }
+      const L = phone.currentTime
+      const S = server.currentTime
+      if (Math.abs(S - L) <= 30) {
+        log('phone and server agree')
+        return
+      }
+      const serverNewer = server.lastUpdate > phone.lastUpdate
+      const newerPos = serverNewer ? S : L
+      const olderPos = serverNewer ? L : S
+      if (newerPos < olderPos - 30) {
+        log(`positions disagree: phone ${this.$secondsToTimestamp(L)}, server ${this.$secondsToTimestamp(S)} - asking`)
+        const when = (ms) => new Date(ms).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
+        const { value } = await Dialog.confirm({
+          title: this.$strings.HeaderWhichPosition,
+          message: this.$getString('MessageWhichPosition', [this.$secondsToTimestamp(L), when(phone.lastUpdate), this.$secondsToTimestamp(S), when(server.lastUpdate)]),
+          okButtonTitle: this.$strings.ButtonPositionServer,
+          cancelButtonTitle: this.$strings.ButtonPositionThisPhone
+        })
+        log(`chosen: ${value ? 'server' : 'this phone'}`)
+        await this.moveTo(value ? S : L, log)
+      } else if (serverNewer) {
+        log(`server is newer and further along (${this.$secondsToTimestamp(S)}) - moving there`)
+        await this.moveTo(S, log)
+        this.undoToast(this.$getString('ToastMovedToPosition', [this.$secondsToTimestamp(S)]), () => {
+          log(`undo: back to ${this.$secondsToTimestamp(L)}`)
+          this.moveTo(L, log)
+        })
+      } else {
+        log(`this phone is newer and further along (${this.$secondsToTimestamp(L)}) - keeping it`)
+        await this.moveTo(L, log)
+      }
+    },
+    hasAudioInProgress(i) {
+      // (ebooks in progress are listed too - skip anything without audio)
+      return i.mediaType === 'podcast' ? !!i.recentEpisode : (i.media?.numTracks || i.media?.duration) > 0
+    },
+    /** Play the downloaded copy of a server item when there is one, as the book card's play button does */
+    async toPlayable(li, log = () => {}) {
+      const episodeId = li.recentEpisode?.id || null
+      const local = await this.$db.getLocalLibraryItemByLId(li.id).catch(() => null)
+      const localEpisode = local && episodeId ? (local.media?.episodes || []).find((ep) => ep.serverEpisodeId === episodeId) : null
+      if (local && (!episodeId || localEpisode)) {
+        log('using the downloaded copy')
+        return { libraryItemId: local.id, episodeId: localEpisode?.id || null, serverLibraryItemId: li.id, serverEpisodeId: episodeId }
+      }
+      return { libraryItemId: li.id, episodeId }
+    },
+    /** Move the paused player to a position and save it on the server and the phone, so the next start agrees */
+    async moveTo(time, log = () => {}) {
+      const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+      for (let i = 0; i < 50 && (!this.$refs.audioPlayer || this.$refs.audioPlayer.showLoadingState || this.$refs.audioPlayer.seekLoading); i++) await sleep(200)
+      if (this.$refs.audioPlayer?.isPlaying) {
+        log('already playing - not moving')
+        return
+      }
+      if (Math.abs((this.$refs.audioPlayer?.currentTime || 0) - time) > 1) this.$refs.audioPlayer?.seek(time)
+      const session = this.currentPlaybackSession
+      if (!session?.libraryItemId || !this.$store.state.user.user) return
+      const path = `/api/me/progress/${session.libraryItemId}${session.episodeId ? `/${session.episodeId}` : ''}`
+      try {
+        const current = await this.$nativeHttp.get(path).catch(() => null)
+        if (!current || Math.abs((current.currentTime || 0) - time) > 1) {
+          const duration = session.duration || current?.duration || 0
+          await this.$nativeHttp.patch(path, { currentTime: time, ...(duration ? { progress: Math.min(1, time / duration) } : {}) })
+        }
+        const saved = await this.$nativeHttp.get(path)
+        const local = this.getLocalMediaProgressForCurrentSession()
+        if (local && saved) await this.syncServerMediaProgressWithLocalMediaProgress(local.id, saved)
+      } catch (error) {
+        log(`saving the position failed: ${error?.message || error}`)
+      }
+    },
+    undoToast(message, undo) {
+      let undone = false
+      this.$toast.info(message, {
+        timeout: 10000,
+        closeOnClick: true,
+        onClick: () => {
+          if (undone) return
+          undone = true
+          undo()
+        }
+      })
+    },
     /** The most recently listened, unfinished audiobook or episode: from the server, else from this phone's downloads */
     async findCurrentBook(log = () => {}) {
       if (this.$store.state.user.user && this.$store.state.networkConnected) {
         let li = null
         try {
           const data = await this.$nativeHttp.get('/api/me/items-in-progress?limit=10', { connectTimeout: 7000, readTimeout: 7000 })
-          // (ebooks in progress are listed too - skip anything without audio)
-          li = (data?.libraryItems || []).find((i) => (i.mediaType === 'podcast' ? !!i.recentEpisode : (i.media?.numTracks || i.media?.duration) > 0))
+          li = (data?.libraryItems || []).find(this.hasAudioInProgress)
           log(`server: ${(data?.libraryItems || []).length} in progress, current: ${li ? li.media?.metadata?.title || li.id : 'none'}`)
           if (!li) return null
         } catch (error) {
           log(`server request failed (${error?.message || error}) - trying this phone's downloads`)
         }
-        if (li) {
-          const episodeId = li.recentEpisode?.id || null
-          // play the downloaded copy when there is one, as the book card's play button does
-          const local = await this.$db.getLocalLibraryItemByLId(li.id).catch(() => null)
-          const localEpisode = local && episodeId ? (local.media?.episodes || []).find((ep) => ep.serverEpisodeId === episodeId) : null
-          if (local && (!episodeId || localEpisode)) {
-            log('using the downloaded copy')
-            return { libraryItemId: local.id, episodeId: localEpisode?.id || null, serverLibraryItemId: li.id, serverEpisodeId: episodeId }
-          }
-          return { libraryItemId: li.id, episodeId }
-        }
+        if (li) return this.toPlayable(li, log)
       } else {
         log(`not signed in to the server (user: ${!!this.$store.state.user.user}, network: ${!!this.$store.state.networkConnected}) - trying this phone's downloads`)
       }
@@ -522,6 +721,8 @@ export default {
     // before the awaits below: the layout can report ready while they are still running, and the
     // "open my current book" step would never run
     this.$eventBus.$on('abs-ui-ready', this.onReady)
+    // open the last book from the phone right away (Android, setting on)
+    this.openFromPhoneDone = this.openFromPhone().catch((error) => AbsLogger.error({ tag: 'OpenCurrentBook', message: `opening from the phone failed: ${error?.message || error}` }))
     this.onLocalMediaProgressUpdateListener = await AbsAudioPlayer.addListener('onLocalMediaProgressUpdate', this.onLocalMediaProgressUpdate)
     this.onSleepTimerEndedListener = await AbsAudioPlayer.addListener('onSleepTimerEnded', this.onSleepTimerEnded)
     this.onSleepTimerSetListener = await AbsAudioPlayer.addListener('onSleepTimerSet', this.onSleepTimerSet)

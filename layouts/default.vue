@@ -376,6 +376,8 @@ export default {
         await this.attemptConnection()
       }
 
+      // note the server's position for the book opened from the phone, before this sync evens them out
+      await this.$refs.streamContainer?.beforeStartupSync?.()?.catch?.(() => {})
       await this.syncLocalSessions(true)
 
       this.hasMounted = true
