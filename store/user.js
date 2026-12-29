@@ -6,6 +6,7 @@ export const state = () => ({
   user: null,
   accessToken: null,
   serverConnectionConfig: null,
+  cachedServerAddress: null, // MediaServer fork: last server's address, only for covers on the saved home screen before sign-in
   settings: {
     mobileOrderBy: 'addedAt',
     mobileOrderDesc: true,
@@ -251,6 +252,9 @@ export const mutations = {
   },
   setServerConnectionConfig(state, serverConnectionConfig) {
     state.serverConnectionConfig = serverConnectionConfig
+  },
+  setCachedServerAddress(state, address) {
+    state.cachedServerAddress = address || null
   },
   setSettings(state, settings) {
     if (!settings) return

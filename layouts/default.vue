@@ -156,17 +156,31 @@ export default {
 
       AbsLogger.info({ tag: 'default', message: `attemptConnection: Got server config, attempt authorize (${serverConfig.name})` })
 
-      const nativeHttpOptions = {
-        headers: {
-          Authorization: `Bearer ${serverConfig.token}`
-        },
-        connectTimeout: 6000,
-        serverConnectionConfig: serverConfig
+      // MediaServer fork: the server's access tokens last an hour, so most app starts begin with an expired one.
+      // Refresh it straight away - the refresh answer is the same as /api/authorize's - instead of
+      // authorize -> 401 -> refresh -> authorize again (two extra round trips before anything can load).
+      let authRes = null
+      if (this.tokenExpiresSoon(serverConfig.token)) {
+        authRes = await this.$nativeHttp.refreshSession(serverConfig)
+        if (authRes) {
+          serverConfig.token = this.$store.getters['user/getToken'] || serverConfig.token
+          AbsLogger.info({ tag: 'Startup', message: `signed in with one token refresh at ${this.msSinceStart()} ms` })
+        }
       }
-      const authRes = await this.$nativeHttp.post(`${serverConfig.address}/api/authorize`, null, nativeHttpOptions).catch((error) => {
-        AbsLogger.error({ tag: 'default', message: `attemptConnection: Server auth failed (${serverConfig.name})` })
-        return false
-      })
+
+      if (!authRes) {
+        const nativeHttpOptions = {
+          headers: {
+            Authorization: `Bearer ${serverConfig.token}`
+          },
+          connectTimeout: 6000,
+          serverConnectionConfig: serverConfig
+        }
+        authRes = await this.$nativeHttp.post(`${serverConfig.address}/api/authorize`, null, nativeHttpOptions).catch((error) => {
+          AbsLogger.error({ tag: 'default', message: `attemptConnection: Server auth failed (${serverConfig.name})` })
+          return false
+        })
+      }
 
       if (!authRes) {
         this.attemptingConnection = false
@@ -210,8 +224,24 @@ export default {
       this.$socket.connect(serverConnectionConfig.address, serverConnectionConfig.token)
 
       AbsLogger.info({ tag: 'default', message: `attemptConnection: Successful connection to last saved server config (${serverConnectionConfig.name})` })
-      await this.initLibraries()
+      // MediaServer fork: signed in - the libraries load alongside the rest of start-up instead of holding it up
       this.attemptingConnection = false
+      this.initLibraries()
+    },
+    // MediaServer fork: true when a JWT access token has expired or expires within a minute
+    tokenExpiresSoon(token) {
+      try {
+        const part = String(token || '').split('.')[1]
+        if (!part) return false
+        const base64 = part.replace(/-/g, '+').replace(/_/g, '/')
+        const payload = JSON.parse(atob(base64.padEnd(Math.ceil(base64.length / 4) * 4, '=')))
+        return !!payload.exp && payload.exp * 1000 < Date.now() + 60 * 1000
+      } catch (error) {
+        return false
+      }
+    },
+    msSinceStart() {
+      return Math.round(window.performance?.now?.() || 0)
     },
     itemRemoved(libraryItem) {
       if (this.$route.name.startsWith('item')) {
@@ -228,10 +258,15 @@ export default {
         return
       }
       this.inittingLibraries = true
-      await this.$store.dispatch('libraries/load')
+      // MediaServer fork: ask for the library list and the last-used library at the same time
+      const libraryId = this.currentLibraryId
+      await Promise.all([this.$store.dispatch('libraries/load'), libraryId ? this.$store.dispatch('libraries/fetch', libraryId) : null])
 
       AbsLogger.info({ tag: 'default', message: `initLibraries loading library ${this.currentLibraryName}` })
-      await this.$store.dispatch('libraries/fetch', this.currentLibraryId)
+      if (!libraryId || this.currentLibraryId !== libraryId) {
+        // no last-used library, or it's gone - fetch the one the list settled on
+        await this.$store.dispatch('libraries/fetch', this.currentLibraryId)
+      }
       this.$eventBus.$emit('library-changed')
       this.inittingLibraries = false
     },
@@ -357,6 +392,7 @@ export default {
 
     if (this.$store.state.isFirstLoad) {
       AbsLogger.info({ tag: 'default', message: `mounted: initializing first load (${this.$platform} v${this.$config.version})` })
+      AbsLogger.info({ tag: 'Startup', message: `app screen ready at ${this.msSinceStart()} ms` })
       this.$store.commit('setIsFirstLoad', false)
 
       this.loadSavedSettings()
@@ -375,6 +411,10 @@ export default {
         AbsLogger.info({ tag: 'default', message: `mounted: Server not connected, attempt connection` })
         await this.attemptConnection()
       }
+      // MediaServer fork: the start-up sign-in is over (signed in or not)
+      this.$store.commit('setAppStartupDone', true)
+      this.$store.commit('user/setCachedServerAddress', null)
+      AbsLogger.info({ tag: 'Startup', message: `sign-in ${this.user ? 'done' : 'not possible'} at ${this.msSinceStart()} ms` })
 
       // note the server's position for the book opened from the phone, before this sync evens them out
       await this.$refs.streamContainer?.beforeStartupSync?.()?.catch?.(() => {})
@@ -383,6 +423,7 @@ export default {
       this.hasMounted = true
 
       AbsLogger.info({ tag: 'default', message: 'mounted: fully initialized' })
+      AbsLogger.info({ tag: 'Startup', message: `start-up sync done at ${this.msSinceStart()} ms` })
       this.$eventBus.$emit('abs-ui-ready')
     }
   },

@@ -37,7 +37,8 @@ export const getters = {
       // Absolute URL covers (should no longer be used)
       if (media.coverPath.startsWith('http:') || media.coverPath.startsWith('https:')) return media.coverPath
 
-      const serverAddress = rootGetters['user/getServerAddress']
+      // MediaServer fork: before sign-in, the saved home screen uses the last server's address (covers need no token)
+      const serverAddress = rootGetters['user/getServerAddress'] || rootState.user.cachedServerAddress
       if (!serverAddress) return placeholder
 
       const lastUpdate = libraryItem.updatedAt || Date.now()

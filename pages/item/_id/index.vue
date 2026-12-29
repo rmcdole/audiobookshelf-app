@@ -199,8 +199,9 @@ export default {
         }
         return redirect(`/item/${libraryItem.libraryItemId}?${queryParams.toString()}`)
       }
-    } else if (!store.state.user.serverConnectionConfig) {
+    } else if (!store.state.user.serverConnectionConfig && !(await store.dispatch('waitForStartupSignIn'))) {
       // Not connected to server
+      // (MediaServer fork: a book tapped on the saved home screen while the app is still signing in waits for it)
       return redirect('/?error=No server connection to get library item')
     }
 

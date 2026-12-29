@@ -209,6 +209,10 @@ export default {
       const startWhenReady = !payload.paused
 
       const isLocal = libraryItemId.startsWith('local')
+      if (!isLocal && !this.$store.state.user.user) {
+        // MediaServer fork: play pressed on the saved home screen while the app is still signing in - wait for it
+        await this.$store.dispatch('waitForStartupSignIn')
+      }
       if (!isLocal) {
         const hasPermission = await this.checkCellularPermission('streaming')
         if (!hasPermission) {

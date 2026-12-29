@@ -162,6 +162,45 @@ export default function ({ store, $db, $socket }, inject) {
     },
 
     /**
+     * MediaServer fork: refresh the access token and return the server's full answer.
+     * /auth/refresh answers with the same payload as /api/authorize (plus the new tokens), so on app start
+     * one refresh can replace authorize -> 401 -> refresh -> authorize again.
+     * Returns null on any failure (the caller then falls back to the normal authorize).
+     * @param {{ id: string, address: string }} serverConnectionConfig
+     */
+    async refreshSession(serverConnectionConfig) {
+      try {
+        if (!serverConnectionConfig?.id || !serverConnectionConfig.address) return null
+        const refreshToken = await $db.getRefreshToken(serverConnectionConfig.id)
+        if (!refreshToken) return null
+
+        const response = await CapacitorHttp.post({
+          url: `${serverConnectionConfig.address}/auth/refresh`,
+          headers: {
+            'Content-Type': 'application/json',
+            'x-refresh-token': refreshToken
+          },
+          data: {},
+          connectTimeout: 6000
+        })
+        const payload = response.status === 200 ? response.data : null
+        if (!payload?.user?.accessToken) {
+          console.error('[nativeHttp] refreshSession: refresh failed with status', response.status)
+          return null
+        }
+
+        await this.updateTokens({ accessToken: payload.user.accessToken, refreshToken: payload.user.refreshToken }, serverConnectionConfig)
+        // the tokens are stored now - hand back the same shape /api/authorize returns
+        delete payload.user.accessToken
+        delete payload.user.refreshToken
+        return payload
+      } catch (error) {
+        console.error('[nativeHttp] refreshSession failed', error)
+        return null
+      }
+    },
+
+    /**
      * Updates the store and secure storage with new tokens
      * @param {Object} tokens - Object containing accessToken and refreshToken
      * @param {{ id: string, address: string, version: string }} serverConnectionConfig

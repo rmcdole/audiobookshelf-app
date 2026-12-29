@@ -1,12 +1,15 @@
 <template>
   <div class="w-full h-full min-h-full relative">
-    <div v-if="attemptingConnection" class="w-full pt-4 flex items-center justify-center">
+    <!-- MediaServer fork: with shelves on screen, the status floats over them so they don't jump when it goes away -->
+    <div v-if="shelves.length && (attemptingConnection || isLoading)" class="absolute top-0 left-0 w-full pt-2 flex justify-center z-40 pointer-events-none">
+      <div class="flex items-center rounded-full bg-bg bg-opacity-90 shadow-lg px-4 py-1">
+        <widgets-loading-spinner />
+        <p class="pl-3 text-sm">{{ attemptingConnection ? $strings.MessageAttemptingServerConnection : $strings.MessageLoadingServerData }}</p>
+      </div>
+    </div>
+    <div v-else-if="attemptingConnection" class="w-full pt-4 flex items-center justify-center">
       <widgets-loading-spinner />
       <p class="pl-4">{{ $strings.MessageAttemptingServerConnection }}</p>
-    </div>
-    <div v-if="shelves.length && isLoading" class="w-full pt-4 flex items-center justify-center">
-      <widgets-loading-spinner />
-      <p class="pl-4">{{ $strings.MessageLoadingServerData }}</p>
     </div>
 
     <div class="w-full" :class="{ 'py-6': altViewEnabled }">
@@ -38,6 +41,11 @@
 </template>
 
 <script>
+import { AbsLogger } from '@/plugins/capacitor'
+
+// MediaServer fork: the last home screen from the server, shown straight away on the next app start
+const SAVED_SHELVES_KEY = 'savedHomeShelves'
+
 export default {
   props: {},
   data() {
@@ -48,7 +56,10 @@ export default {
       lastServerFetchLibraryId: null,
       lastLocalFetch: 0,
       localLibraryItems: [],
-      isLoading: false
+      isLoading: false,
+      showingSavedShelves: false,
+      usedSavedLibraries: false,
+      loggedServerShelves: false
     }
   },
   watch: {
@@ -78,6 +89,15 @@ export default {
     user(newVal, oldVal) {
       if ((newVal && !oldVal) || (!newVal && oldVal)) {
         console.log(`[categories] user changed so fetching categories`)
+        this.fetchCategories()
+      }
+    },
+    appStartupDone(done) {
+      // MediaServer fork: couldn't sign in on start-up - swap the saved home screen for this phone's downloads
+      if (done && this.showingSavedShelves && !this.user) {
+        if (this.usedSavedLibraries) this.$store.commit('libraries/reset') // back to the signed-out state
+        this.usedSavedLibraries = false
+        this.lastLocalFetch = 0
         this.fetchCategories()
       }
     }
@@ -112,6 +132,9 @@ export default {
     },
     attemptingConnection() {
       return this.$store.state.attemptingConnection
+    },
+    appStartupDone() {
+      return this.$store.state.appStartupDone
     }
   },
   methods: {
@@ -211,6 +234,11 @@ export default {
 
       // TODO: Find a better way to keep the shelf up-to-date with local vs server library because this is a disaster
       const isConnectedToServerWithInternet = this.user && this.currentLibraryId && this.networkConnected
+      if (!isConnectedToServerWithInternet && this.showingSavedShelves && !this.$store.state.appStartupDone) {
+        // MediaServer fork: still signing in - keep the saved home screen up until that's settled
+        console.log('[categories] fetchCategories: still signing in, keeping the saved home screen')
+        return
+      }
       if (isConnectedToServerWithInternet) {
         if (this.lastServerFetch && Date.now() - this.lastServerFetch < 5000 && this.lastServerFetchLibraryId == this.currentLibraryId) {
           console.log(`[categories] fetchCategories server fetch was ${Date.now() - this.lastServerFetch}ms ago so not doing it.`)
@@ -235,50 +263,127 @@ export default {
 
       this.isLoading = true
 
+      // MediaServer fork: ask the server while this phone's downloads are read, not after
+      const serverRequest = isConnectedToServerWithInternet
+        ? this.$nativeHttp.get(`/api/libraries/${this.currentLibraryId}/personalized?minified=1&include=rssfeed,numEpisodesIncomplete`, { connectTimeout: 10000 }).catch((error) => {
+            console.error('[categories] Failed to fetch categories', error)
+            return []
+          })
+        : null
+
       // Set local library items first
       this.localLibraryItems = await this.$db.getLocalLibraryItems()
       const localCategories = this.getLocalMediaItemCategories()
-      this.shelves = localCategories
-      console.log('[categories] Local shelves set', this.shelves.length, this.lastLocalFetch)
+      if (!serverRequest || !this.showingSavedShelves) {
+        // (the saved home screen, if shown, stays up until the server answers)
+        this.shelves = localCategories
+        this.showingSavedShelves = false
+        console.log('[categories] Local shelves set', this.shelves.length, this.lastLocalFetch)
+      }
 
-      if (isConnectedToServerWithInternet) {
-        const categories = await this.$nativeHttp.get(`/api/libraries/${this.currentLibraryId}/personalized?minified=1&include=rssfeed,numEpisodesIncomplete`, { connectTimeout: 10000 }).catch((error) => {
-          console.error('[categories] Failed to fetch categories', error)
-          return []
-        })
+      if (serverRequest) {
+        const categories = await serverRequest
         if (!categories.length) {
           // Failed to load categories so use local shelves
           console.warn(`[categories] Failed to get server categories so using local categories`)
           this.lastServerFetch = 0
           this.lastLocalFetch = Date.now()
+          this.shelves = localCategories
+          this.showingSavedShelves = false
           this.isLoading = false
           console.log('[categories] Local shelves set from failure', this.shelves.length, this.lastLocalFetch)
           return
         }
 
-        this.shelves = categories.map((cat) => {
-          if (cat.type == 'book' || cat.type == 'podcast' || cat.type == 'episode') {
-            // Map localLibraryItem to entities
-            cat.entities = cat.entities.map((entity) => {
-              const localLibraryItem = this.localLibraryItems.find((lli) => {
-                return lli.libraryItemId == entity.id
-              })
-              if (localLibraryItem) {
-                entity.localLibraryItem = localLibraryItem
-              }
-              return entity
-            })
-          }
-          return cat
-        })
-
-        // Only add the local shelf with the same media type
-        const localShelves = localCategories.filter((cat) => cat.type === this.currentLibraryMediaType && !cat.localOnly)
-        this.shelves.push(...localShelves)
+        const shelvesJson = JSON.stringify(categories) // saved before this phone's downloads are attached
+        // Only add the local shelf with the same media type (the library list may still be loading - then go by the shelves)
+        this.shelves = this.withLocalShelves(categories, this.currentLibraryMediaType || this.guessMediaType(categories))
+        this.showingSavedShelves = false
+        this.saveShelves(shelvesJson)
         console.log('[categories] Server shelves set', this.shelves.length, this.lastServerFetch)
+        if (!this.loggedServerShelves) {
+          this.loggedServerShelves = true
+          AbsLogger.info({ tag: 'Startup', message: `home screen: server shelves shown at ${Math.round(window.performance?.now?.() || 0)} ms` })
+        }
       }
 
       this.isLoading = false
+    },
+    // server shelves with this phone's copies attached, plus the downloads shelf of the same media type
+    withLocalShelves(categories, mediaType) {
+      const shelves = categories.map((cat) => {
+        if (cat.type == 'book' || cat.type == 'podcast' || cat.type == 'episode') {
+          // Map localLibraryItem to entities
+          cat.entities = cat.entities.map((entity) => {
+            const localLibraryItem = this.localLibraryItems.find((lli) => {
+              return lli.libraryItemId == entity.id
+            })
+            if (localLibraryItem) {
+              entity.localLibraryItem = localLibraryItem
+            }
+            return entity
+          })
+        }
+        return cat
+      })
+      const localShelves = this.getLocalMediaItemCategories().filter((cat) => cat.type === mediaType && !cat.localOnly)
+      return shelves.concat(localShelves)
+    },
+    guessMediaType(categories) {
+      return categories.some((cat) => cat.type === 'podcast' || cat.type === 'episode') ? 'podcast' : 'book'
+    },
+    /**
+     * MediaServer fork: show the home screen saved on the last visit straight away, while the app signs in.
+     * Only for the same server login and library; replaced as soon as the server answers.
+     */
+    async showSavedShelves() {
+      if (this.user || this.$store.state.appStartupDone) return false
+      try {
+        const raw = await this.$localStore.getPreferenceByKey(SAVED_SHELVES_KEY)
+        const saved = raw ? JSON.parse(raw) : null
+        if (!saved?.shelves?.length) return false
+        const deviceData = await this.$db.getDeviceData()
+        if (!deviceData?.lastServerConnectionConfigId || saved.serverConfigId !== deviceData.lastServerConnectionConfigId) return false
+        const lastLibraryId = await this.$localStore.getLastLibraryId()
+        if (lastLibraryId && saved.libraryId !== lastLibraryId) return false
+
+        this.localLibraryItems = await this.$db.getLocalLibraryItems()
+        // the real thing may have got here first
+        if (this.user || this.$store.state.appStartupDone || this.loggedServerShelves) return false
+
+        this.$store.commit('user/setCachedServerAddress', saved.serverAddress)
+        if (saved.libraries?.length && !this.$store.state.libraries.libraries.length) {
+          // the library settings decide the cover shape - without them the covers would change shape once signed in
+          this.$store.commit('libraries/set', saved.libraries)
+          this.$store.commit('libraries/setCurrentLibrary', saved.libraryId)
+          this.usedSavedLibraries = true
+        }
+        this.shelves = this.withLocalShelves(saved.shelves, saved.mediaType || this.guessMediaType(saved.shelves))
+        this.showingSavedShelves = true
+        this.isLoading = true
+        AbsLogger.info({ tag: 'Startup', message: `home screen: saved copy shown at ${Math.round(window.performance?.now?.() || 0)} ms` })
+        return true
+      } catch (error) {
+        console.error('[categories] showSavedShelves failed', error)
+        return false
+      }
+    },
+    async saveShelves(shelvesJson) {
+      // the library list loads alongside the shelves - wait for it (it's saved too)
+      for (let i = 0; i < 50 && !this.$store.state.libraries.lastLoad; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 200))
+      }
+      if (!this.$store.state.libraries.lastLoad) return
+      const meta = {
+        serverConfigId: this.$store.getters['user/getServerConnectionConfigId'],
+        serverAddress: this.$store.getters['user/getServerAddress'],
+        libraryId: this.currentLibraryId,
+        mediaType: this.currentLibraryMediaType,
+        libraries: this.$store.state.libraries.libraries
+      }
+      if (!meta.serverConfigId || !meta.serverAddress || !meta.libraryId || !meta.libraries?.length) return
+      const json = JSON.stringify(meta)
+      this.$localStore.setPreferenceByKey(SAVED_SHELVES_KEY, `${json.slice(0, -1)},"savedAt":${Date.now()},"shelves":${shelvesJson}}`)
     },
     libraryChanged() {
       if (this.currentLibraryId) {
@@ -340,6 +445,7 @@ export default {
 
     this.initListeners()
     await this.$store.dispatch('globals/loadLocalMediaProgress')
+    await this.showSavedShelves()
     console.log(`[categories] mounted so fetching categories`)
     this.fetchCategories()
   },

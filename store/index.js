@@ -17,6 +17,7 @@ export const state = () => ({
   networkConnectionType: null,
   isNetworkUnmetered: true,
   isFirstLoad: true,
+  appStartupDone: false, // MediaServer fork: the start-up sign-in has finished (signed in or not)
   isFirstAudioLoad: true,
   hasStoragePermission: false,
   selectedLibraryItem: null,
@@ -103,6 +104,22 @@ export const getters = {
 }
 
 export const actions = {
+  // MediaServer fork: while the app is still signing in on start-up, wait for it (up to timeoutMs)
+  // instead of failing straight away with "no server connection". Resolves true when signed in.
+  waitForStartupSignIn({ state, rootState }, timeoutMs = 8000) {
+    const signedIn = () => !!(rootState.user.user && rootState.user.serverConnectionConfig)
+    const settled = () => state.appStartupDone && !state.attemptingConnection
+    if (signedIn() || settled()) return Promise.resolve(signedIn())
+    return new Promise((resolve) => {
+      const started = Date.now()
+      const timer = setInterval(() => {
+        if (signedIn() || settled() || Date.now() - started > timeoutMs) {
+          clearInterval(timer)
+          resolve(signedIn())
+        }
+      }, 100)
+    })
+  },
   // Listen for network connection
   async setupNetworkListener({ state, commit }) {
     if (state.isNetworkListenerInit) return
@@ -168,6 +185,9 @@ export const mutations = {
   },
   setIsFirstLoad(state, val) {
     state.isFirstLoad = val
+  },
+  setAppStartupDone(state, val) {
+    state.appStartupDone = val
   },
   setIsFirstAudioLoad(state, val) {
     state.isFirstAudioLoad = val
