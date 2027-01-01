@@ -58,9 +58,10 @@
         <span class="material-symbols fill text-white cover-tap-icon">{{ coverTapIcon }}</span>
       </div>
 
-      <!-- Sync failed indicator - shows error icon if progress sync failed -->
-      <div v-if="syncStatus === $constants.SyncStatus.FAILED" class="absolute top-0 left-0 w-full h-full flex items-center justify-center z-30" @click.stop="showSyncsFailedDialog">
-        <span class="material-symbols text-error text-3xl">error</span>
+      <!-- Sync failed indicator: a small badge in the corner (full screen: tap it for the details). It used
+           to cover the whole cover and swallow taps, so a failed sync stopped the cover from playing -->
+      <div v-if="syncStatus === $constants.SyncStatus.FAILED" class="sync-failed-badge absolute z-40 flex items-center justify-center rounded-full bg-bg bg-opacity-80" :class="showFullscreen ? 'pointer-events-auto p-1' : 'pointer-events-none'" @click.stop="showSyncsFailedDialog">
+        <span class="material-symbols text-error" :class="showFullscreen ? 'text-2xl' : 'text-sm'">cloud_off</span>
       </div>
     </div>
 
@@ -144,7 +145,7 @@
 
 <script>
 import { Capacitor } from '@capacitor/core'
-import { AbsAudioPlayer } from '@/plugins/capacitor'
+import { AbsAudioPlayer, AbsLogger } from '@/plugins/capacitor'
 import { Dialog } from '@capacitor/dialog'
 import { getAverageColorFromCoverUrl } from '@/utils/coverAverageColor'
 import WrappingMarquee from '@/assets/WrappingMarquee.js'
@@ -208,6 +209,7 @@ export default {
       coverTapIcon: null,
       coverTapKey: 0,
       coverTapTimeout: null,
+      playAfterCheckTimeout: null,
       lockHoldTimer: null,
       lockHoldDone: false
     }
@@ -484,7 +486,7 @@ export default {
         this.clickContainer()
         return
       }
-      if (this.showLoadingState) return
+      if (this.isLoading) return
       const wasPlaying = this.isPlaying
       await this.playPauseClick()
       this.coverTapIcon = wasPlaying ? 'pause' : 'play_arrow'
@@ -759,13 +761,36 @@ export default {
     },
     async playPauseClick() {
       await this.$hapticsImpact()
-      if (this.showLoadingState) return
+      if (this.isLoading) return
+      if (this.isCheckingServerProgress) {
+        // the app is asking the server where this book is up to: play as soon as it answers, but
+        // never wait long - playing doesn't depend on the server
+        this.playAfterServerCheck()
+        return
+      }
 
       this.isPlaying = !!((await AbsAudioPlayer.playPause()) || {}).playing
       this.isEnded = false
     },
+    playAfterServerCheck() {
+      if (this.playAfterCheckTimeout) return
+      this.playAfterCheckTimeout = setTimeout(() => {
+        AbsLogger.info({ tag: 'AudioPlayer', message: 'play tapped during a slow server progress check - playing without waiting for it' })
+        this.runPlayAfterServerCheck()
+      }, 2500)
+    },
+    runPlayAfterServerCheck() {
+      if (!this.playAfterCheckTimeout) return
+      clearTimeout(this.playAfterCheckTimeout)
+      this.playAfterCheckTimeout = null
+      this.isCheckingServerProgress = false
+      if (this.playbackSession && !this.isPlaying) this.play()
+    },
     setIsCheckingServerProgress(value) {
       this.isCheckingServerProgress = !!value
+      // a play tap that came in meanwhile: run it after the container has moved the player to the
+      // server's position (it does that straight after this call, before any timer can fire)
+      if (!value && this.playAfterCheckTimeout) setTimeout(() => this.runPlayAfterServerCheck(), 0)
     },
     play() {
       AbsAudioPlayer.playPlayer()
@@ -925,6 +950,8 @@ export default {
       AbsAudioPlayer.closePlayback()
     },
     endPlayback() {
+      clearTimeout(this.playAfterCheckTimeout)
+      this.playAfterCheckTimeout = null
       this.$store.commit('setPlaybackSession', null)
       this.showFullscreen = false
       this.isEnded = false
@@ -1136,6 +1163,7 @@ export default {
 
     this.forceCloseDropdownMenu()
     clearTimeout(this.coverTapTimeout)
+    clearTimeout(this.playAfterCheckTimeout)
     clearTimeout(this.lockHoldTimer)
     this.$eventBus.$off('minimize-player', this.minimizePlayerEvt)
     document.body.removeEventListener('touchstart', this.touchstart)
@@ -1344,6 +1372,15 @@ export default {
   bottom: calc(50% + 120px - (calc(var(--cover-image-height)) / 2));
   border-radius: 16px;
   overflow: hidden;
+}
+
+.sync-failed-badge {
+  top: 1px;
+  right: 1px;
+}
+.fullscreen .sync-failed-badge {
+  top: 10px;
+  right: 10px;
 }
 
 .fullscreen #playerControls {

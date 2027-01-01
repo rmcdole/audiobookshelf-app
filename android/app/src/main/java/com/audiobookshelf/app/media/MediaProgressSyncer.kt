@@ -143,6 +143,33 @@ class MediaProgressSyncer(
     }
   }
 
+  /**
+   * Stop before loading the next book. For a downloaded book the position is saved on the phone
+   * straight away and the server copy is sent in the background, so a slow or unreachable server
+   * never holds up the next book (it used to wait for the server, 10+ s on a bad connection).
+   * A streamed book still waits: the server closes its session as soon as the next one opens.
+   */
+  fun stopForNextItem(cb: () -> Unit) {
+    if (!listeningTimerRunning || !currentIsLocal) return stop(true, cb)
+
+    listeningTimerTask?.cancel()
+    listeningTimerTask = null
+    listeningTimerRunning = false
+    Log.d(tag, "stopForNextItem: Stopping listening for $currentDisplayTitle")
+
+    val stoppedSession = currentPlaybackSession
+    val currentTime = playerNotificationService.getCurrentTimeSeconds()
+    if (currentTime > 0) {
+      sync(true, currentTime) { syncResult ->
+        stoppedSession?.let { MediaEventManager.stopEvent(it, syncResult) }
+      }
+    } else {
+      stoppedSession?.let { MediaEventManager.stopEvent(it, null) }
+    }
+    reset()
+    cb()
+  }
+
   fun pause(cb: () -> Unit) {
     if (!listeningTimerRunning) return
 
@@ -155,9 +182,13 @@ class MediaProgressSyncer(
     val currentTime = playerNotificationService.getCurrentTimeSeconds()
     if (currentTime > 0) { // Current time should always be > 0 on pause
       sync(true, currentTime) { syncResult ->
-        lastSyncTime = 0L
-        Log.d(tag, "pause: Set last sync time 0 $lastSyncTime")
-        failedSyncs = 0
+        // (on a slow connection playback may have resumed before this sync finished: start() has
+        // set things up again, and clearing lastSyncTime now would stop every sync until next pause)
+        if (!listeningTimerRunning) {
+          lastSyncTime = 0L
+          Log.d(tag, "pause: Set last sync time 0 $lastSyncTime")
+          failedSyncs = 0
+        }
 
         currentPlaybackSession?.let { playbackSession ->
           MediaEventManager.pauseEvent(playbackSession, syncResult)
@@ -274,18 +305,24 @@ class MediaProgressSyncer(
                         isConnectedToSameServer
         ) {
           apiHandler.sendLocalProgressSync(it) { syncSuccess, errorMsg ->
+            // (after stopForNextItem this answer can arrive when the next book is already playing)
+            val stillCurrent = currentPlaybackSession?.id == it.id
             if (syncSuccess) {
-              failedSyncs = 0
-              playerNotificationService.alertSyncSuccess()
+              if (stillCurrent) {
+                failedSyncs = 0
+                playerNotificationService.alertSyncSuccess()
+              }
               DeviceManager.dbManager.removePlaybackSession(it.id) // Remove session from db
               AbsLogger.info("MediaProgressSyncer", "sync: Successfully synced local progress (title: \"$currentDisplayTitle\") (currentTime: $currentTime) (session id: ${it.id})")
-            } else {
+            } else if (stillCurrent) {
               failedSyncs++
               if (failedSyncs == 2) {
                 playerNotificationService.alertSyncFailing() // Show alert in client
                 failedSyncs = 0
               }
               AbsLogger.error("MediaProgressSyncer", "sync: Local progress sync failed (count: $failedSyncs) (title: \"$currentDisplayTitle\") (currentTime: $currentTime) (session id: ${it.id}) (${DeviceManager.serverConnectionConfigName})")
+            } else {
+              AbsLogger.error("MediaProgressSyncer", "sync: Local progress sync for a stopped book failed - it is sent again at the next app start (session id: ${it.id})")
             }
 
             cb(SyncResult(true, syncSuccess, errorMsg))

@@ -252,7 +252,7 @@ class AbsAudioPlayer : Plugin() {
           }
 
           if (playerNotificationService.mediaProgressSyncer.listeningTimerRunning) { // If progress syncing then first stop before preparing next
-            playerNotificationService.mediaProgressSyncer.stop {
+            playerNotificationService.mediaProgressSyncer.stopForNextItem {
               Log.d(tag, "Media progress syncer was already syncing - stopped")
               PlayerListener.lazyIsPlaying = false
 
@@ -274,7 +274,7 @@ class AbsAudioPlayer : Plugin() {
     } else { // Play library item from server
       val playItemRequestPayload = playerNotificationService.getPlayItemRequestPayload(false)
       Handler(Looper.getMainLooper()).post {
-        playerNotificationService.mediaProgressSyncer.stop {
+        playerNotificationService.mediaProgressSyncer.stopForNextItem {
           apiHandler.playLibraryItem(libraryItemId, episodeId, playItemRequestPayload) {
             if (it == null) {
               call.resolve(JSObject("{\"error\":\"Server play request failed\"}"))
